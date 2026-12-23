@@ -40,18 +40,14 @@ function ExplorerContent() {
   const searchParams = useSearchParams();
 
   const categoryParam = searchParams.get("category");
-  const initialCategory = (CATEGORIES as readonly string[]).includes(categoryParam ?? "")
+  const category: Category | "All" = (CATEGORIES as readonly string[]).includes(
+    categoryParam ?? ""
+  )
     ? (categoryParam as Category)
     : "All";
 
   const [query, setQuery] = React.useState("");
-  const [category, setCategory] = React.useState<Category | "All">(initialCategory);
   const [openResource, setOpenResource] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    const next = searchParams.get("category");
-    setCategory((CATEGORIES as readonly string[]).includes(next ?? "") ? (next as Category) : "All");
-  }, [searchParams]);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -81,7 +77,6 @@ function ExplorerContent() {
   }, []);
 
   const setActiveCategory = (next: Category | "All") => {
-    setCategory(next);
     const params = new URLSearchParams(searchParams.toString());
     if (next === "All") params.delete("category");
     else params.set("category", next);

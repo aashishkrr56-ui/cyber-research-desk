@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowUpDown,
   NotebookPen,
@@ -60,28 +60,37 @@ export default function NotesPage() {
 
 function NotesContent() {
   const searchParams = useSearchParams();
-  const { notes, createNote, updateNote, deleteNote, hydrated } = useStore();
+  const router = useRouter();
+  const { notes, createNote, updateNote, deleteNote } = useStore();
 
   const [query, setQuery] = React.useState("");
   const [category, setCategory] = React.useState<Category | "All">("All");
   const [sort, setSort] = React.useState<SortMode>("updated");
-  const [editorOpen, setEditorOpen] = React.useState(false);
-  const [editing, setEditing] = React.useState<Note | null>(null);
+  const [editor, setEditor] = React.useState<{ open: boolean; note: Note | null }>({
+    open: false,
+    note: null,
+  });
   const [pendingDelete, setPendingDelete] = React.useState<Note | null>(null);
 
-  const highlightId = searchParams.get("note");
-  const handledHighlight = React.useRef<string | null>(null);
+  const noteParam = searchParams.get("note");
+  const [closedHighlight, setClosedHighlight] = React.useState<string | null>(null);
 
-  React.useEffect(() => {
-    if (!highlightId || !hydrated) return;
-    if (handledHighlight.current === highlightId) return;
-    const note = notes.find((n) => n.id === highlightId);
-    if (note) {
-      handledHighlight.current = highlightId;
-      setEditing(note);
-      setEditorOpen(true);
+  const linkedNote = noteParam ? (notes.find((n) => n.id === noteParam) ?? null) : null;
+  const highlighted = linkedNote && closedHighlight !== noteParam ? linkedNote : null;
+
+  const editorOpen = editor.open || highlighted !== null;
+  const editingNote = editor.open ? editor.note : highlighted;
+
+  const closeEditor = () => {
+    setEditor({ open: false, note: null });
+    if (noteParam) {
+      setClosedHighlight(noteParam);
+      const params = new URLSearchParams(searchParams.toString());
+      params.delete("note");
+      const qs = params.toString();
+      router.replace(qs ? `/notes?${qs}` : "/notes", { scroll: false });
     }
-  }, [highlightId, notes, hydrated]);
+  };
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -99,8 +108,7 @@ function NotesContent() {
   }, [notes, query, category, sort]);
 
   const openCreate = () => {
-    setEditing(null);
-    setEditorOpen(true);
+    setEditor({ open: true, note: null });
   };
 
   return (
@@ -255,8 +263,7 @@ function NotesContent() {
                     variant="outline"
                     className="flex-1"
                     onClick={() => {
-                      setEditing(note);
-                      setEditorOpen(true);
+                      setEditor({ open: true, note });
                     }}
                   >
                     <Pencil className="size-3.5" />
@@ -279,14 +286,16 @@ function NotesContent() {
       )}
 
       <NoteEditor
+        key={`${editingNote?.id ?? "new"}-${editorOpen ? "open" : "closed"}`}
         open={editorOpen}
-        note={editing}
-        onOpenChange={setEditorOpen}
+        note={editingNote}
+        onOpenChange={(open) => {
+          if (!open) closeEditor();
+        }}
         onSave={(values) => {
-          if (editing) updateNote(editing.id, values);
+          if (editingNote) updateNote(editingNote.id, values);
           else createNote(values);
-          setEditorOpen(false);
-          setEditing(null);
+          closeEditor();
         }}
       />
 
@@ -332,18 +341,10 @@ function NoteEditor({
   onOpenChange: (open: boolean) => void;
   onSave: (values: { title: string; content: string; category: Category }) => void;
 }) {
-  const [title, setTitle] = React.useState("");
-  const [content, setContent] = React.useState("");
-  const [category, setCategory] = React.useState<Category>(CATEGORIES[0]);
+  const [title, setTitle] = React.useState(note?.title ?? "");
+  const [content, setContent] = React.useState(note?.content ?? "");
+  const [category, setCategory] = React.useState<Category>(note?.category ?? CATEGORIES[0]);
   const [error, setError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (!open) return;
-    setTitle(note?.title ?? "");
-    setContent(note?.content ?? "");
-    setCategory(note?.category ?? CATEGORIES[0]);
-    setError(null);
-  }, [open, note]);
 
   const submit = () => {
     if (!title.trim() && !content.trim()) {

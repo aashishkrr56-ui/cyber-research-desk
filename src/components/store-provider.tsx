@@ -30,22 +30,63 @@ const StoreContext = React.createContext<StoreContextValue | null>(null);
 
 const MAX_ACTIVITY = 40;
 
+interface StoreSnapshot {
+  state: AppState;
+  hydrated: boolean;
+}
+
+const SERVER_SNAPSHOT: StoreSnapshot = { state: EMPTY_STATE, hydrated: false };
+
+let snapshot: StoreSnapshot = SERVER_SNAPSHOT;
+const listeners = new Set<() => void>();
+
 function makeId(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = React.useState<AppState>(EMPTY_STATE);
-  const [hydrated, setHydrated] = React.useState(false);
+function readStoredState(): AppState {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    return raw ? sanitizeState(JSON.parse(raw)) : EMPTY_STATE;
+  } catch {
+    // ignore corrupted storage
+    return EMPTY_STATE;
+  }
+}
 
-  React.useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) setState(sanitizeState(JSON.parse(raw)));
-    } catch {
-      // ignore corrupted storage
-    }
-    setHydrated(true);
+function emit(next: StoreSnapshot) {
+  snapshot = next;
+  for (const listener of Array.from(listeners)) listener();
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  if (!snapshot.hydrated) {
+    emit({ state: readStoredState(), hydrated: true });
+  }
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSnapshot(): StoreSnapshot {
+  return snapshot;
+}
+
+function getServerSnapshot(): StoreSnapshot {
+  return SERVER_SNAPSHOT;
+}
+
+export function StoreProvider({ children }: { children: React.ReactNode }) {
+  const { state, hydrated } = React.useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    getServerSnapshot
+  );
+
+  const update = React.useCallback((updater: (prev: AppState) => AppState) => {
+    const next = updater(snapshot.state);
+    emit({ state: next, hydrated: snapshot.hydrated });
   }, []);
 
   React.useEffect(() => {
@@ -57,31 +98,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [state, hydrated]);
 
-  const pushActivity = React.useCallback(
-    (entry: Omit<ActivityEntry, "id" | "timestamp">) => {
-      setState((prev) => {
-        const next: ActivityEntry = {
-          ...entry,
-          id: makeId("act"),
-          timestamp: Date.now(),
-        };
-        return { ...prev, activity: [next, ...prev.activity].slice(0, MAX_ACTIVITY) };
-      });
-    },
-    []
-  );
-
   const isBookmarked = React.useCallback(
-    (resourceId: string) => state.bookmarks.some((b) => b.resourceId === resourceId),
-    [state.bookmarks]
+    (resourceId: string) => snapshot.state.bookmarks.some((b) => b.resourceId === resourceId),
+    []
   );
 
   const toggleBookmark = React.useCallback(
     (resourceId: string) => {
       const resource = getResourceById(resourceId);
       if (!resource) return;
-      setState((prev) => {
-        const exists = prev.bookmarks.some((b) => b.resourceId === resourceId);
+      const exists = snapshot.state.bookmarks.some((b) => b.resourceId === resourceId);
+      update((prev) => {
         const bookmarks: Bookmark[] = exists
           ? prev.bookmarks.filter((b) => b.resourceId !== resourceId)
           : [{ resourceId, savedAt: Date.now() }, ...prev.bookmarks];
@@ -99,9 +126,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           activity: [activity, ...prev.activity].slice(0, MAX_ACTIVITY),
         };
       });
-      toast.success(isBookmarked(resourceId) ? "Removed from bookmarks" : "Saved to bookmarks");
+      toast.success(exists ? "Removed from bookmarks" : "Saved to bookmarks");
     },
-    [isBookmarked]
+    [update]
   );
 
   const createNote = React.useCallback(
@@ -115,7 +142,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
-      setState((prev) => ({
+      update((prev) => ({
         ...prev,
         notes: [note, ...prev.notes],
         activity: [
@@ -133,12 +160,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       toast.success("Note created");
       return note;
     },
-    []
+    [update]
   );
 
   const updateNote = React.useCallback(
     (id: string, input: { title: string; content: string; category: Category }) => {
-      setState((prev) => {
+      update((prev) => {
         const existing = prev.notes.find((n) => n.id === id);
         if (!existing) return prev;
         const updated: Note = {
@@ -166,54 +193,60 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       });
       toast.success("Note updated");
     },
-    []
+    [update]
   );
 
-  const deleteNote = React.useCallback((id: string) => {
-    setState((prev) => {
-      const existing = prev.notes.find((n) => n.id === id);
-      if (!existing) return prev;
-      return {
+  const deleteNote = React.useCallback(
+    (id: string) => {
+      update((prev) => {
+        const existing = prev.notes.find((n) => n.id === id);
+        if (!existing) return prev;
+        return {
+          ...prev,
+          notes: prev.notes.filter((n) => n.id !== id),
+          activity: [
+            {
+              id: makeId("act"),
+              type: "note_deleted" as ActivityType,
+              title: existing.title,
+              detail: existing.category,
+              timestamp: Date.now(),
+            },
+            ...prev.activity,
+          ].slice(0, MAX_ACTIVITY),
+        };
+      });
+      toast.success("Note deleted");
+    },
+    [update]
+  );
+
+  const logResourceOpened = React.useCallback(
+    (resourceId: string) => {
+      const resource = getResourceById(resourceId);
+      if (!resource) return;
+      update((prev) => ({
         ...prev,
-        notes: prev.notes.filter((n) => n.id !== id),
         activity: [
           {
             id: makeId("act"),
-            type: "note_deleted" as ActivityType,
-            title: existing.title,
-            detail: existing.category,
+            type: "resource_opened" as ActivityType,
+            title: resource.title,
+            detail: resource.source,
+            href: `/explorer?resource=${resource.id}`,
             timestamp: Date.now(),
           },
           ...prev.activity,
         ].slice(0, MAX_ACTIVITY),
-      };
-    });
-    toast.success("Note deleted");
-  }, []);
-
-  const logResourceOpened = React.useCallback((resourceId: string) => {
-    const resource = getResourceById(resourceId);
-    if (!resource) return;
-    setState((prev) => ({
-      ...prev,
-      activity: [
-        {
-          id: makeId("act"),
-          type: "resource_opened" as ActivityType,
-          title: resource.title,
-          detail: resource.source,
-          href: `/explorer?resource=${resource.id}`,
-          timestamp: Date.now(),
-        },
-        ...prev.activity,
-      ].slice(0, MAX_ACTIVITY),
-    }));
-  }, []);
+      }));
+    },
+    [update]
+  );
 
   const clearActivity = React.useCallback(() => {
-    setState((prev) => ({ ...prev, activity: [] }));
+    update((prev) => ({ ...prev, activity: [] }));
     toast.success("Activity cleared");
-  }, []);
+  }, [update]);
 
   const value = React.useMemo<StoreContextValue>(
     () => ({
@@ -227,7 +260,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       logResourceOpened,
       clearActivity,
     }),
-    [state, hydrated, isBookmarked, toggleBookmark, createNote, updateNote, deleteNote, logResourceOpened, clearActivity]
+    [
+      state,
+      hydrated,
+      isBookmarked,
+      toggleBookmark,
+      createNote,
+      updateNote,
+      deleteNote,
+      logResourceOpened,
+      clearActivity,
+    ]
   );
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
